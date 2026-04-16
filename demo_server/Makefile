@@ -10,5 +10,6 @@ all: $(TARGETS)
 clean:
 	rm -f $(TARGETS) *.o
 
-demo_server: demo_server.o
-demo_server.o: demo_server.c error_pixeldata.h snailload_pixeldata.h
+demo_server: demo_server.o cache.o
+demo_server.o: demo_server.c cache.h error_pixeldata.h snailload_pixeldata.h
+cache.o: cache.c cache.h
