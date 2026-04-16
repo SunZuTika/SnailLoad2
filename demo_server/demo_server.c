@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include "cache.h"
 #include "error_pixeldata.h"
 #include "snailload_pixeldata.h"
 
@@ -475,9 +476,16 @@ static int send_html(int client_sock, const char *htmlstr)
   return send_simple(client_sock, "text/html", htmlstr, strlen(htmlstr));
 }
 
+static const char not_found_body[] = "<html><head><title>Not found</title></head><body>The file was not found!</body></html>";
+
+#define CACHE_KEY_INDEX      "index"
+#define CACHE_KEY_NOT_FOUND  "not_found"
+#define CACHE_KEY_ERROR_BMP  "error_bmp"
+
 static int send_not_found(int client_sock)
 {
-  static const char body[] = "<html><head><title>Not found</title></head><body>The file was not found!</body></html>";
+  if(cache_has(CACHE_KEY_NOT_FOUND))
+    return cache_send(client_sock, CACHE_KEY_NOT_FOUND);
 
   char header[MAX_HEADER_LENGTH+1U];
   const size_t written = snprintf(header, sizeof(header),
@@ -488,18 +496,21 @@ static int send_not_found(int client_sock)
       "Connection: close\r\n"
       "Content-Type: text/html\r\n"
       "\r\n",
-      sizeof(body)-1U
+      sizeof(not_found_body)-1U
   );
   assert(written < sizeof(header));
 
   if(send_all(client_sock, header, written) == -1)
     return -1;
 
-  return send_all(client_sock, body, sizeof(body)-1U);
+  return send_all(client_sock, not_found_body, sizeof(not_found_body)-1U);
 }
 
 static int send_index(int client_sock)
 {
+  if(cache_has(CACHE_KEY_INDEX))
+    return cache_send(client_sock, CACHE_KEY_INDEX);
+
   return send_html(client_sock, index_html);
 }
 
@@ -582,6 +593,21 @@ static void paint_row(uint8_t *row, size_t row_size, uint16_t bit_depth, uint32_
 
 static int send_full(int client_sock)
 {
+  //the error image is identical for every client, so we try to serve
+  //the pre-rendered response from the in-memory cache first
+  if(cache_has(CACHE_KEY_ERROR_BMP))
+  {
+    if(cache_send(client_sock, CACHE_KEY_ERROR_BMP) == 0)
+      return 0;
+
+    //if the client disconnected mid-write, that's not a real error;
+    //treat it the same way as the legacy row-by-row loop below
+    if(errno == EPIPE || errno == ECONNRESET || errno == ETIMEDOUT)
+      return 0;
+
+    return -1;
+  }
+
   const uint32_t row_size = get_row_size(BITMAP_WIDTH_PIXELS, 4U);
   uint8_t *row = calloc(row_size, sizeof(uint8_t));
   if(row == NULL)
@@ -822,6 +848,80 @@ static int handle_connections(int passive_sock)
   }
 }
 
+//Pre-render the "server full" BMP error image (HTTP response + BMP
+//header + color table + pixel data) and put the resulting bytes into
+//the cache under CACHE_KEY_ERROR_BMP. The image is identical for every
+//client, so serving it from memory avoids rebuilding ~512 KB of pixel
+//data per request.
+static int precompute_error_bmp(void)
+{
+  static const char header[] =
+      "HTTP/1.1 200 OK\r\n"
+      "Server: SnailLoadPlotgen\r\n"
+      "Cache-Control: no-cache\r\n"
+      "Content-Language: en\r\n"
+      "Connection: close\r\n"
+      "Content-Type: image/bmp\r\n"
+      "\r\n";
+  const size_t header_size = sizeof(header) - 1U;
+
+  struct bmp_header bmp_header;
+  bmp_header_init(&bmp_header, BITMAP_WIDTH_PIXELS, max_trace_length, 4U, num_colors);
+
+  const uint32_t row_size = get_row_size(BITMAP_WIDTH_PIXELS, 4U);
+  const size_t pixel_bytes = (size_t)row_size * (size_t)max_trace_length;
+  const size_t total_size = header_size
+                          + sizeof(bmp_header)
+                          + sizeof(color_table)
+                          + pixel_bytes;
+
+  unsigned char *buf = malloc(total_size);
+  if(buf == NULL)
+    return -1;
+
+  size_t pos = 0U;
+  memcpy(buf + pos, header, header_size);             pos += header_size;
+  memcpy(buf + pos, &bmp_header, sizeof(bmp_header)); pos += sizeof(bmp_header);
+  memcpy(buf + pos, color_table, sizeof(color_table)); pos += sizeof(color_table);
+
+  unsigned char *pixels = buf + pos;
+  memset(pixels, 0, pixel_bytes);
+  for(size_t i = 0U; i < max_trace_length; ++i)
+  {
+    unsigned char *row = pixels + (size_t)row_size * i;
+    for(uint32_t j = 0U; j < BITMAP_WIDTH_PIXELS; ++j)
+      set_pixel_color(row, row_size, 4U, j, error_pixeldata[i * 1024U + j]);
+  }
+
+  const int rc = cache_store_raw(CACHE_KEY_ERROR_BMP, buf, total_size);
+  free(buf);
+  return rc;
+}
+
+//Populate the in-memory response cache with the fully-formed HTTP
+//responses for every static resource served by the demo server. This
+//runs once, in the parent process, before any clients are accepted;
+//the child processes inherit the cache via fork() + copy-on-write.
+static void init_response_cache(void)
+{
+  if(cache_init() == -1)
+  {
+    perror("cache_init");
+    return;
+  }
+
+  if(cache_store_http(CACHE_KEY_INDEX, "200 OK", "text/html",
+                      index_html, strlen(index_html)) == -1)
+    perror("cache_store_http(index)");
+
+  if(cache_store_http(CACHE_KEY_NOT_FOUND, "404 File not found", "text/html",
+                      not_found_body, sizeof(not_found_body) - 1U) == -1)
+    perror("cache_store_http(not_found)");
+
+  if(precompute_error_bmp() == -1)
+    perror("precompute_error_bmp");
+}
+
 static uintmax_t umax_from_cmdline(const char *name, const char *val, uintmax_t min, uintmax_t max)
 {
   char *endptr;
@@ -916,6 +1016,7 @@ int main(int argc, char **argv)
   }
 
   try_load_index_html();
+  init_response_cache();
 
   printf("Will generate traces for at most %f seconds.\n", (double)max_trace_length * ((double)timeslice_nsecs / 1.0e9));
   printf("Trace image size will be %" PRIu32 " bytes.\n", get_bmp_size(BITMAP_WIDTH_PIXELS, max_trace_length, 4U, num_colors));
